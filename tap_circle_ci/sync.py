@@ -5,6 +5,7 @@ from typing import Dict
 import singer
 
 from tap_circle_ci.client import Client
+from tap_circle_ci.exceptions import ClientError
 from tap_circle_ci.streams import STREAMS
 
 LOGGER = singer.get_logger()
@@ -36,17 +37,24 @@ def get_org_slugs(client: Client, config: dict) -> list:
     return [org["slug"] for org in response if org.get("slug")]
 
 
+def _discover_projects(client: Client, config: dict) -> list:
+    """Collect projects across all accessible orgs, tolerating per-org failures."""
+    projects = []
+    for org_slug in get_org_slugs(client, config):
+        try:
+            projects.extend(get_all_projects(client, org_slug))
+        except ClientError:
+            LOGGER.warning("Failed to fetch projects for org '%s', skipping.", org_slug)
+    return projects
+
+
 def sync(config: dict, state: Dict, catalog: singer.Catalog):
     """performs sync for selected streams."""
     client = Client(config)
     projects = (
         list(filter(None, client.config["project_slugs"].split(" ")))
         if config.get("project_slugs")
-        else [
-            project
-            for org_slug in get_org_slugs(client, config)
-            for project in get_all_projects(client, org_slug)
-        ]
+        else _discover_projects(client, config)
     )
     with singer.Transformer() as transformer:
         for stream in catalog.get_selected_streams(state):
