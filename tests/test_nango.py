@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import tap_circle_ci
+import tap_circle_ci.streams.workflow_metrics
 from tap_circle_ci import nango
 
 NANGO_CONFIG = {
@@ -144,6 +145,76 @@ class TestOrgSlugs(unittest.TestCase):
         client.get.return_value = {"items": []}
 
         self.assertEqual(get_org_slugs(client, {}), [])
+
+
+class TestProjectDiscovery(unittest.TestCase):
+    def test_null_project_list_gives_no_projects(self):
+        from tap_circle_ci.sync import get_all_projects
+
+        client = mock.Mock()
+        client.get.return_value = {"all_projects": None}
+
+        self.assertEqual(get_all_projects(client, "gh/acme"), [])
+
+    def test_failing_organization_is_skipped(self):
+        from tap_circle_ci.exceptions import Http403RequestError
+        from tap_circle_ci.sync import discover_projects
+
+        client = mock.Mock()
+        client.get.side_effect = [
+            [{"slug": "gh/personal"}, {"slug": "gh/acme"}],
+            Http403RequestError(),
+            {"all_projects": ["api", "web"]},
+        ]
+
+        self.assertEqual(discover_projects(client, {}), ["gh/acme/api", "gh/acme/web"])
+
+    def test_configured_organization_failure_is_raised(self):
+        from tap_circle_ci.exceptions import Http403RequestError
+        from tap_circle_ci.sync import discover_projects
+
+        client = mock.Mock()
+        client.get.side_effect = Http403RequestError()
+
+        with self.assertRaises(Http403RequestError):
+            discover_projects(client, {"org_slug": "gh/acme"})
+
+
+class TestWorkflowMetricsBookmarks(unittest.TestCase):
+    def sync_project(self, state, project):
+        from tap_circle_ci.streams.workflow_metrics import WorkflowMetrics
+
+        client = mock.Mock()
+        client.config = {"start_date": "2026-01-01T00:00:00Z"}
+        stream = WorkflowMetrics(client)
+        stream.project = project
+        seen = {}
+
+        def get_records(workflow_name, bookmark_date):
+            seen[workflow_name] = bookmark_date
+            return [], tap_circle_ci.streams.workflow_metrics.strptime_to_utc("2026-03-01T00:00:00Z")
+
+        with mock.patch.object(stream, "get_workflows", return_value=([("build", "p1")], 0)), \
+                mock.patch.object(stream, "get_records", side_effect=get_records), \
+                mock.patch("tap_circle_ci.streams.workflow_metrics.write_state"):
+            state = stream.sync(state, {}, {}, mock.Mock())
+        return state, seen["build"]
+
+    def test_bookmarks_are_kept_per_project(self):
+        state, _ = self.sync_project({}, "gh/acme/api")
+        _, other_project_bookmark = self.sync_project(state, "gh/acme/web")
+
+        bookmarks = state["bookmarks"]["workflow_metrics"]
+        self.assertIn("gh/acme/api/build", bookmarks)
+        self.assertEqual(other_project_bookmark, "2026-01-01T00:00:00Z")
+
+    def test_legacy_workflow_bookmark_is_used_once(self):
+        state = {"bookmarks": {"workflow_metrics": {"build": "2026-02-01T00:00:00Z"}}}
+
+        state, bookmark = self.sync_project(state, "gh/acme/api")
+
+        self.assertEqual(bookmark, "2026-02-01T00:00:00Z")
+        self.assertIn("gh/acme/api/build", state["bookmarks"]["workflow_metrics"])
 
 
 if __name__ == "__main__":
