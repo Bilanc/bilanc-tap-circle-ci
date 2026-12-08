@@ -1,0 +1,139 @@
+{
+  "type": [
+    "null",
+    "object"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "name": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "component_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "component_name": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "component_labels": {
+      "type": [
+        "null",
+        "array"
+      ],
+      "items": {
+        "type": [
+          "null",
+          "object"
+        ],
+        "properties": {
+          "key": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "value": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
+      }
+    },
+    "environment_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "environment_name": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "namespace": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "is_live": {
+      "type": [
+        "null",
+        "boolean"
+      ]
+    },
+    "pipeline_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "workflow_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "job_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "job_number": {
+      "type": [
+        "null",
+        "integer"
+      ]
+    },
+    "last_deployed_at": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    },
+    "project_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "project_slug": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "organization_id": {
+      "type": [
+        "null",
+        "string"
+      ]
+    },
+    "inserted_at": {
+      "type": [
+        "null",
+        "string"
+      ],
+      "format": "date-time"
+    }
+  }
+}
