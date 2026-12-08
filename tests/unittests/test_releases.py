@@ -19,7 +19,7 @@ RESPONSES = {
         {"items": [{"id": "env-stg", "name": "staging"}], "next_page_token": None},
     ],
     f"{API_ROOT}/deploy/components": [
-        {"items": [{"id": "comp-1", "name": "api", "labels": ["backend"]}], "next_page_token": None},
+        {"items": [{"id": "comp-1", "name": "api", "labels": [{"key": "type", "value": "backend"}]}], "next_page_token": None},
     ],
     f"{API_ROOT}/deploy/components/comp-1/versions": [
         {
@@ -75,7 +75,7 @@ class TestReleases(unittest.TestCase):
         prod, stg = records
         self.assertEqual(prod["id"], "comp-1:env-prod:default:v1.2.0")
         self.assertEqual(prod["component_name"], "api")
-        self.assertEqual(prod["component_labels"], ["backend"])
+        self.assertEqual(prod["component_labels"], [{"key": "type", "value": "backend"}])
         self.assertEqual(prod["environment_name"], "production")
         self.assertEqual(prod["project_slug"], PROJECT_SLUG)
         self.assertEqual(prod["organization_id"], ORG_ID)
