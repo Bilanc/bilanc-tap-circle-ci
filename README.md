@@ -11,6 +11,7 @@ This tap:
   - [Pipelines](https://circleci.com/docs/api/v2/#get-all-pipelines)
   - [Workflows](https://circleci.com/docs/api/v2/#get-a-pipeline-39-s-workflows)
   - [Jobs](https://circleci.com/docs/api/v2/#get-a-workflow-39-s-jobs)
+  - [Releases](https://circleci.com/docs/api/v2/#tag/Deploy) (deployed versions of each deploy component, per environment)
 - Outputs the schema for each resource
 - Incrementally pulls data based on the input state
 
