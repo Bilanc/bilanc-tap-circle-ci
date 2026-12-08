@@ -85,14 +85,21 @@ class WorkflowMetrics(IncrementalStream):
             with metrics.Counter(self.tap_stream_id) as counter:
                 for index, (workflow_name, pipeline_id) in enumerate(set(pipelines[start_index:]), max(start_index, 1)):
                     LOGGER.info("Syncing jobs for workflow *****%s (%s/%s)", workflow_name, index, prod_len)
-                    bookmark_date = self.get_bookmark(state, workflow_name)
+                    bookmark_key = f"{self.project}/{workflow_name}"
+                    bookmark_date = get_bookmark(
+                        state, self.tap_stream_id, bookmark_key
+                    )
+                    if not bookmark_date:
+                        bookmark_date = self.get_bookmark(state, workflow_name)
+                        if bookmark_date:
+                            state = clear_bookmark(state, self.tap_stream_id, workflow_name)
                     records, max_bookmark = self.get_records(workflow_name, bookmark_date)
                     for rec in records:
                         rec["_workflow_name"], rec["_pipeline_id"] = workflow_name, pipeline_id
                         rec["inserted_at"] = utils.now().isoformat()
                         write_record(self.tap_stream_id, transformer.transform(rec, schema, stream_metadata))
                         counter.increment()
-                    state = self.write_bookmark(state, workflow_name, strftime(max_bookmark))
+                    state = self.write_bookmark(state, bookmark_key, strftime(max_bookmark))
                     state = self.write_bookmark(state, "currently_syncing", workflow_name)
                     write_state(state)
             state = clear_bookmark(state, self.tap_stream_id, "currently_syncing")
