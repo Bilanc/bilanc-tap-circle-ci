@@ -88,7 +88,11 @@ class WorkflowMetrics(IncrementalStream):
                     bookmark_key = f"{self.project}/{workflow_name}"
                     bookmark_date = get_bookmark(
                         state, self.tap_stream_id, bookmark_key
-                    ) or self.get_bookmark(state, workflow_name)
+                    )
+                    if not bookmark_date:
+                        bookmark_date = self.get_bookmark(state, workflow_name)
+                        if bookmark_date:
+                            state = clear_bookmark(state, self.tap_stream_id, workflow_name)
                     records, max_bookmark = self.get_records(workflow_name, bookmark_date)
                     for rec in records:
                         rec["_workflow_name"], rec["_pipeline_id"] = workflow_name, pipeline_id

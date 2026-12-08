@@ -5,7 +5,7 @@ from typing import Dict
 import singer
 
 from tap_circle_ci.client import Client
-from tap_circle_ci.exceptions import ClientError
+from tap_circle_ci.exceptions import ClientError, Http403RequestError
 from tap_circle_ci.streams import STREAMS
 
 LOGGER = singer.get_logger()
@@ -45,7 +45,7 @@ def discover_projects(client: Client, config: dict) -> list:
     for org_slug in get_org_slugs(client, config):
         try:
             projects += get_all_projects(client, org_slug)
-        except ClientError as error:
+        except Http403RequestError as error:
             LOGGER.warning("Skipping CircleCI organization %s: %s", org_slug, error)
     return projects
 
