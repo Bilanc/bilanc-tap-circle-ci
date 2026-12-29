@@ -50,6 +50,19 @@ def discover_projects(client: Client, config: dict) -> list:
     return projects
 
 
+def resumable_state(state: Dict) -> Dict:
+    bookmarks = {
+        stream: {key: value for key, value in saved.items() if key != "currently_syncing"}
+        for stream, saved in ((state or {}).get("bookmarks") or {}).items()
+    }
+    bookmarks["workflows"] = {
+        project: pipeline_ids
+        for project, pipeline_ids in bookmarks.get("workflows", {}).items()
+        if isinstance(pipeline_ids, list)
+    }
+    return {"bookmarks": bookmarks}
+
+
 def sync(config: dict, state: Dict, catalog: singer.Catalog):
     """performs sync for selected streams."""
     client = Client(config)
@@ -58,23 +71,23 @@ def sync(config: dict, state: Dict, catalog: singer.Catalog):
         if config.get("project_slugs")
         else discover_projects(client, config)
     )
+    state = resumable_state(state)
+    selected = {stream.tap_stream_id: stream for stream in catalog.get_selected_streams(state)}
+    streams = [(STREAMS[name](client), selected[name]) for name in STREAMS if name in selected]
+    for stream_obj, stream in streams:
+        singer.write_schema(
+            stream.tap_stream_id, stream.schema.to_dict(), stream_obj.key_properties, stream.replication_key
+        )
     with singer.Transformer() as transformer:
-        for stream in catalog.get_selected_streams(state):
-            tap_stream_id = stream.tap_stream_id
-            stream_schema = stream.schema.to_dict()
-            stream_metadata = singer.metadata.to_map(stream.metadata)
-            stream_obj = STREAMS[tap_stream_id](client)
-            LOGGER.info("Starting sync for stream: %s", tap_stream_id)
-            state = singer.set_currently_syncing(state, tap_stream_id)
-            singer.write_state(state)
-            singer.write_schema(tap_stream_id, stream_schema, stream_obj.key_properties, stream.replication_key)
-            for project in projects:
+        for project in projects:
+            for stream_obj, stream in streams:
+                LOGGER.info("Syncing %s for project %s", stream.tap_stream_id, project)
                 stream_obj.project = project
-                LOGGER.info("Starting sync for project: %s", project)
                 state = stream_obj.sync(
-                    state=state, schema=stream_schema, stream_metadata=stream_metadata, transformer=transformer
+                    state=state,
+                    schema=stream.schema.to_dict(),
+                    stream_metadata=singer.metadata.to_map(stream.metadata),
+                    transformer=transformer,
                 )
             singer.write_state(state)
-
-    state = singer.set_currently_syncing(state, None)
     singer.write_state(state)

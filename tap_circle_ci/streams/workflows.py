@@ -1,23 +1,15 @@
-"""tap-circle-ci product-reviews stream module."""
-from datetime import datetime
+"""tap-circle-ci workflows stream module."""
 from typing import Dict, List, Tuple
 
-from singer import (
-    Transformer,
-    clear_bookmark,
-    get_bookmark,
-    get_logger,
-    metrics,
-    utils,
-    write_record,
-    write_state,
-)
-from singer.utils import strftime, strptime_to_utc
+from singer import Transformer, get_logger, metrics, utils, write_record
+from singer.utils import strptime_to_utc
 
 from .abstracts import IncrementalStream
-from .pipelines import Pipelines
+from .pipelines import UNFINISHED_FOR, Pipelines
 
 LOGGER = get_logger()
+
+UNFINISHED_STATUSES = {"running", "failing", "on_hold"}
 
 
 class Workflows(IncrementalStream):
@@ -32,133 +24,59 @@ class Workflows(IncrementalStream):
     url_endpoint = "https://circleci.com/api/v2/pipeline/PIPELINE_ID/workflow"
     project = None
 
-    def get_pipelines(self, state: Dict) -> Tuple[List, int]:
-        """Returns index for sync resuming on interuption."""
-        shared_pipeline_ids = Pipelines(self.client).prefetch_pipeline_ids(self.project)
-        last_synced = get_bookmark(state, self.tap_stream_id, "currently_syncing", False)
-        last_sync_index = 0
-        if last_synced:
-            for pos, prod_id in enumerate(shared_pipeline_ids):
-                if prod_id == last_synced:
-                    LOGGER.warning("Last Sync was interrupted after product *****%s", str(prod_id)[-4:])
-                    last_sync_index = pos
-                    break
-        return shared_pipeline_ids, last_sync_index
-
-    def get_records(self, pipeline_id: str, bookmark_date: str, parent_record_tracker: List[str] = []) -> Tuple[List, datetime]:
+    def get_records(self, pipeline_id: str) -> List[Dict]:
         # pylint: disable=W0221
         """performs api querying and pagination of response."""
         params = {}
         extraction_url = self.url_endpoint.replace("PIPELINE_ID", pipeline_id)
-        config_start = self.client.config.get(self.config_start_key, False)
-        bookmark_date = bookmark_date or config_start
-        bookmark_date = current_max = max(strptime_to_utc(bookmark_date), strptime_to_utc(config_start))
-        filtered_records, parent_record_ids, parent_record_names = [], [], []
+        records = []
         while True:
             response = self.client.get(extraction_url, params, {})
             raw_records = response.get("items", [])
-            next_page_token = response.get("next_page_token", None)
-            if not raw_records:
-                break
-            for record in raw_records:
-                parent_record_ids.append((record["id"], pipeline_id))
-                if record["name"] not in parent_record_tracker:
-                    parent_record_names.append((record["name"], pipeline_id))
-                    parent_record_tracker.append(record["name"])
-                record_timestamp = strptime_to_utc(record[self.replication_key])
-                if record_timestamp >= bookmark_date:
-                    current_max = max(current_max, record_timestamp)
-                    filtered_records.append(record)
-            if next_page_token is None:
-                break
+            records += raw_records
+            next_page_token = response.get("next_page_token")
+            if not raw_records or next_page_token is None:
+                return records
             params["page-token"] = next_page_token
-        return (parent_record_ids, parent_record_names, filtered_records, current_max)
+
+    def share_workflows(self, workflows: Dict[str, Tuple[str, str, str]]) -> None:
+        self.client.shared_workflows = {**(self.client.shared_workflows or {}), self.project: workflows}
 
     def sync(self, state: Dict, schema: Dict, stream_metadata: Dict, transformer: Transformer) -> Dict:
-        """Sync implementation for `product_reviews` stream."""
+        """Sync implementation for `workflows` stream."""
         # pylint: disable=R0914
-        with metrics.Timer(self.tap_stream_id, None):
-            pipelines, start_index = self.get_pipelines(state)
-            LOGGER.info("STARTING SYNC FROM INDEX %s", start_index)
-            prod_len = len(pipelines)
-            pipeline_wflo_ids = []
-            pipeline_wflo_names = []
-            with metrics.Counter(self.tap_stream_id) as counter:
-                for index, pipeline_id in enumerate(pipelines[start_index:], max(start_index, 1)):
-                    LOGGER.info("Syncing workflows for pipeline *****%s (%s/%s)", pipeline_id[-4:], index, prod_len)
-                    bookmark_date = self.get_bookmark(state, pipeline_id)
-                    parent_record_ids, parent_record_names, records, max_bookmark = self.get_records(pipeline_id, bookmark_date)
-                    pipeline_wflo_ids += parent_record_ids
-                    pipeline_wflo_names += parent_record_names
-                    for rec in records:
-                        rec["inserted_at"] = utils.now().isoformat()
-                        write_record(self.tap_stream_id, transformer.transform(rec, schema, stream_metadata))
+        start_date = strptime_to_utc(self.client.config[self.config_start_key])
+        unfinished_since = utils.now() - UNFINISHED_FOR
+        previously_unfinished = state.get("bookmarks", {}).get(self.tap_stream_id, {}).get(self.project) or []
+        pipeline_ids = list(
+            dict.fromkeys([*Pipelines(self.client).prefetch_pipeline_ids(self.project), *previously_unfinished])
+        )
+        workflows, unfinished = {}, []
+        with metrics.Timer(self.tap_stream_id, None), metrics.Counter(self.tap_stream_id) as counter:
+            for index, pipeline_id in enumerate(pipeline_ids, 1):
+                LOGGER.info("Syncing workflows for pipeline *****%s (%s/%s)", pipeline_id[-4:], index, len(pipeline_ids))
+                for record in self.get_records(pipeline_id):
+                    workflows[record["id"]] = (record["name"], pipeline_id, record["created_at"])
+                    created_at = strptime_to_utc(record[self.replication_key])
+                    if record.get("status") in UNFINISHED_STATUSES and created_at >= unfinished_since:
+                        unfinished.append(pipeline_id)
+                    if created_at >= start_date:
+                        record["inserted_at"] = utils.now().isoformat()
+                        write_record(self.tap_stream_id, transformer.transform(record, schema, stream_metadata))
                         counter.increment()
+        self.share_workflows(workflows)
+        return self.write_bookmark(state, self.project, list(dict.fromkeys(unfinished)))
 
-                    LOGGER.info("Total records synced : %s", len(records))
-                    state = self.write_bookmark(state, pipeline_id, strftime(max_bookmark))
-                    state = self.write_bookmark(state, "currently_syncing", pipeline_id)
-                    write_state(state)
-                if self.client.shared_workflow_ids is None:
-                    self.client.shared_workflow_ids = {}
-                if self.client.shared_workflow_names is None:
-                    self.client.shared_workflow_names = {}
-            pipeline_wflo_ids.sort(key=lambda x: x[1])
-            pipeline_wflo_names.sort(key=lambda x: x[1])
-            self.client.shared_workflow_ids.update({self.project: pipeline_wflo_ids})
-            self.client.shared_workflow_names.update({self.project: pipeline_wflo_names})
-            state = clear_bookmark(state, self.tap_stream_id, "currently_syncing")
-        return state
-
-    def prefetch_workflow_ids(self, project) -> List:
-        """Helper method implemented for other streams to load all parent
-        workflow_ids.
-
-        eg: workflow id's are required to fetch `jobs`
-        """
-        # This stream is a child stream of the `pipeline` stream hence it requires prefetching of pipelines to fetch all workflows
-        workflow_ids = self.client.shared_workflow_ids or {}
-        pipeline_wflo_ids = []
+    def prefetch_workflows(self, project: str) -> Dict[str, Tuple[str, str, str]]:
+        """Returns the project's workflows as {id: (name, pipeline id, created_at)}."""
         self.project = project
-        if workflow_ids and self.project in workflow_ids:
-            return workflow_ids[self.project]
-
-        project_pipeline_ids = Pipelines(self.client).prefetch_pipeline_ids(self.project)
-        LOGGER.info("Fetching all workflow records for Pipelines")
-        pipeline_len = len(project_pipeline_ids)
-        LOGGER.info("Total Pipelines %s for project %s", pipeline_len, self.project)
-        for index, pipeline_id in enumerate(project_pipeline_ids):
-            LOGGER.info("Fetching workflows for pipeline *****%s (%s/%s)", pipeline_id[-4:], index, pipeline_len)
-            parent_ids, *_ = self.get_records(pipeline_id, None)
-            pipeline_wflo_ids += parent_ids
-        pipeline_wflo_ids.sort(key=lambda x: x[1])
-        LOGGER.info("Total workflows fetched %s for project %s", len(pipeline_wflo_ids), self.project)
-        self.client.shared_workflow_ids = {self.project: pipeline_wflo_ids}
-        return pipeline_wflo_ids
-    
-    def prefetch_workflow_names(self, project) -> List:
-        """Helper method implemented for other streams to load all parent
-        workflow_names.
-
-        eg: workflow id's are required to fetch `insights`
-        """
-        # This stream is a child stream of the `pipeline` stream hence it requires prefetching of pipelines to fetch all workflows
-        workflow_names = self.client.shared_workflow_names or {}
-        LOGGER.info(workflow_names)
-        pipeline_wflo_names = []
-        self.project = project
-        if workflow_names and self.project in workflow_names:
-            return workflow_names[self.project]
-
-        project_pipeline_ids = Pipelines(self.client).prefetch_pipeline_ids(self.project)
-        LOGGER.info("Fetching all workflow records for Pipelines")
-        pipeline_len = len(project_pipeline_ids)
-        LOGGER.info("Total Pipelines %s for project %s", pipeline_len, self.project)
-        for index, pipeline_id in enumerate(project_pipeline_ids):
-            LOGGER.info("Fetching workflows for pipeline *****%s (%s/%s)", pipeline_id[-4:], index, pipeline_len)
-            parent_ids, parent_names, *_ = self.get_records(pipeline_id, None, pipeline_wflo_names)
-            pipeline_wflo_names += parent_names
-        pipeline_wflo_names.sort(key=lambda x: x[1])
-        self.client.shared_workflow_names = {self.project: pipeline_wflo_names}
-        return pipeline_wflo_names
-
+        if project not in (self.client.shared_workflows or {}):
+            LOGGER.info("Fetching all workflow records for project %s", project)
+            self.share_workflows(
+                {
+                    record["id"]: (record["name"], pipeline_id, record["created_at"])
+                    for pipeline_id in Pipelines(self.client).prefetch_pipeline_ids(project)
+                    for record in self.get_records(pipeline_id)
+                }
+            )
+        return self.client.shared_workflows[project]

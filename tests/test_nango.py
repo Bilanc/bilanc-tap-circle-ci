@@ -190,13 +190,12 @@ class TestWorkflowMetricsBookmarks(unittest.TestCase):
         stream.project = project
         seen = {}
 
-        def get_records(workflow_name, bookmark_date):
+        def get_records(workflow_name, bookmark_date, _oldest_workflow):
             seen[workflow_name] = bookmark_date
             return [], tap_circle_ci.streams.workflow_metrics.strptime_to_utc("2026-03-01T00:00:00Z")
 
-        with mock.patch.object(stream, "get_workflows", return_value=([("build", "p1")], 0)), \
-                mock.patch.object(stream, "get_records", side_effect=get_records), \
-                mock.patch("tap_circle_ci.streams.workflow_metrics.write_state"):
+        client.shared_workflows = {project: {"w1": ("build", "p1", "2026-03-01T00:00:00Z")}}
+        with mock.patch.object(stream, "get_records", side_effect=get_records):
             state = stream.sync(state, {}, {}, mock.Mock())
         return state, seen["build"]
 

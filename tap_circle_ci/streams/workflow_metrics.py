@@ -1,6 +1,7 @@
 """tap-circle-ci product-reviews stream module."""
 
-from typing import Dict, List, Tuple
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple
 
 from singer import (
     Transformer,
@@ -9,15 +10,18 @@ from singer import (
     get_logger,
     metrics,
     utils,
+    write_bookmark,
     write_record,
-    write_state,
 )
 
 from .abstracts import IncrementalStream
+from .pipelines import UNFINISHED_FOR
 from .workflows import Workflows
 from singer.utils import strftime, strptime_to_utc
 
 LOGGER = get_logger()
+
+AWAITING_METRICS = "awaiting_metrics"
 
 
 class WorkflowMetrics(IncrementalStream):
@@ -31,29 +35,19 @@ class WorkflowMetrics(IncrementalStream):
     replication_key = "created_at"
     valid_replication_keys = ["created_at"]
     config_start_key = "start_date"
+    workflow_endpoint = "https://circleci.com/api/v2/workflow/WORKFLOW_ID"
 
-    def get_workflows(self, state: Dict) -> Tuple[List, int]:
-        """Returns index for sync resuming on interuption."""
-        shared_workflow_names = Workflows(self.client).prefetch_workflow_names(self.project)
-        last_synced = get_bookmark(state, self.tap_stream_id, "currently_syncing", False)
-        last_sync_index = 0
-        if last_synced:
-            for pos, (workflow_name, _) in enumerate(shared_workflow_names):
-                if workflow_name == last_synced:
-                    LOGGER.warning("Last Sync was interrupted after product *****%s", workflow_name)
-                    last_sync_index = pos
-                    break
-        LOGGER.info("last index for workflow-jobs %s", last_sync_index)
-        return shared_workflow_names, last_sync_index
-
-    def get_records(self, workflow_name: str, bookmark_date: str) -> List:
+    def get_records(
+        self, workflow_name: str, bookmark_date: str, oldest_workflow: Optional[datetime] = None
+    ) -> Tuple[List, datetime]:
         # pylint: disable=W0221
         """performs api querying and pagination of response."""
         params = {}
         extraction_url = self.url_endpoint.replace("WORKFLOW_NAME", workflow_name).replace("PROJECT", self.project)
         config_start = self.client.config.get(self.config_start_key, False)
-        bookmark_date = bookmark_date or config_start
-        bookmark_date = current_max = max(strptime_to_utc(bookmark_date), strptime_to_utc(config_start))
+        current_max = max(strptime_to_utc(bookmark_date or config_start), strptime_to_utc(config_start))
+        earliest = max(utils.now() - UNFINISHED_FOR, strptime_to_utc(config_start))
+        read_from = min(current_max, max(oldest_workflow or current_max, earliest))
         records = []
         while True:
             response = self.client.get(extraction_url, params, {})
@@ -63,7 +57,7 @@ class WorkflowMetrics(IncrementalStream):
                 break
             for record in raw_records:
                 record_timestamp = strptime_to_utc(record[self.replication_key])
-                if record_timestamp >= bookmark_date:
+                if record_timestamp >= read_from:
                     current_max = max(current_max, record_timestamp)
                     records.append(record)
                 else:
@@ -75,32 +69,48 @@ class WorkflowMetrics(IncrementalStream):
 
         return records, current_max
 
+    def get_pipeline_id(self, workflow_id: str) -> Optional[str]:
+        return self.client.get(self.workflow_endpoint.replace("WORKFLOW_ID", workflow_id), {}, {}).get("pipeline_id")
+
     def sync(self, state: Dict, schema: Dict, stream_metadata: Dict, transformer: Transformer) -> Dict:
-        """Sync implementation for `jobs` stream."""
+        """Sync implementation for `workflow_metrics` stream."""
         # pylint: disable=R0914
-        with metrics.Timer(self.tap_stream_id, None):
-            pipelines, start_index = self.get_workflows(state)
-            LOGGER.info("STARTING SYNC FROM INDEX %s", start_index)
-            prod_len = len(pipelines)
-            with metrics.Counter(self.tap_stream_id) as counter:
-                for index, (workflow_name, pipeline_id) in enumerate(set(pipelines[start_index:]), max(start_index, 1)):
-                    LOGGER.info("Syncing jobs for workflow *****%s (%s/%s)", workflow_name, index, prod_len)
-                    bookmark_key = f"{self.project}/{workflow_name}"
-                    bookmark_date = get_bookmark(
-                        state, self.tap_stream_id, bookmark_key
-                    )
-                    if not bookmark_date:
-                        bookmark_date = self.get_bookmark(state, workflow_name)
-                        if bookmark_date:
-                            state = clear_bookmark(state, self.tap_stream_id, workflow_name)
-                    records, max_bookmark = self.get_records(workflow_name, bookmark_date)
-                    for rec in records:
-                        rec["_workflow_name"], rec["_pipeline_id"] = workflow_name, pipeline_id
-                        rec["inserted_at"] = utils.now().isoformat()
-                        write_record(self.tap_stream_id, transformer.transform(rec, schema, stream_metadata))
-                        counter.increment()
-                    state = self.write_bookmark(state, bookmark_key, strftime(max_bookmark))
-                    state = self.write_bookmark(state, "currently_syncing", workflow_name)
-                    write_state(state)
-            state = clear_bookmark(state, self.tap_stream_id, "currently_syncing")
-        return state
+        awaiting = state.get("bookmarks", {}).get(AWAITING_METRICS, {}).get(self.project) or {}
+        workflows = {**awaiting, **Workflows(self.client).prefetch_workflows(self.project)}
+        oldest_by_name = {}
+        for name, _, created_at in workflows.values():
+            created_at = strptime_to_utc(created_at)
+            oldest_by_name[name] = min(oldest_by_name.get(name, created_at), created_at)
+
+        received = set()
+        with metrics.Timer(self.tap_stream_id, None), metrics.Counter(self.tap_stream_id) as counter:
+            for index, (workflow_name, oldest_workflow) in enumerate(oldest_by_name.items(), 1):
+                LOGGER.info("Syncing metrics for workflow %s (%s/%s)", workflow_name, index, len(oldest_by_name))
+                bookmark_key = f"{self.project}/{workflow_name}"
+                bookmark_date = get_bookmark(state, self.tap_stream_id, bookmark_key)
+                if not bookmark_date:
+                    bookmark_date = self.get_bookmark(state, workflow_name)
+                    if bookmark_date:
+                        state = clear_bookmark(state, self.tap_stream_id, workflow_name)
+                records, max_bookmark = self.get_records(workflow_name, bookmark_date, oldest_workflow)
+                for rec in records:
+                    if rec["id"] in workflows:
+                        pipeline_id = workflows[rec["id"]][1]
+                    elif strptime_to_utc(rec[self.replication_key]) > strptime_to_utc(bookmark_date):
+                        pipeline_id = self.get_pipeline_id(rec["id"])
+                    else:
+                        continue
+                    received.add(rec["id"])
+                    rec["_workflow_name"], rec["_pipeline_id"] = workflow_name, pipeline_id
+                    rec["inserted_at"] = utils.now().isoformat()
+                    write_record(self.tap_stream_id, transformer.transform(rec, schema, stream_metadata))
+                    counter.increment()
+                state = self.write_bookmark(state, bookmark_key, strftime(max_bookmark))
+
+        awaited_since = utils.now() - UNFINISHED_FOR
+        still_awaiting = {
+            workflow_id: list(workflow)
+            for workflow_id, workflow in workflows.items()
+            if workflow_id not in received and strptime_to_utc(workflow[2]) >= awaited_since
+        }
+        return write_bookmark(state, AWAITING_METRICS, self.project, still_awaiting)
