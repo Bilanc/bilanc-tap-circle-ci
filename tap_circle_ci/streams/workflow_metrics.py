@@ -46,7 +46,8 @@ class WorkflowMetrics(IncrementalStream):
         extraction_url = self.url_endpoint.replace("WORKFLOW_NAME", workflow_name).replace("PROJECT", self.project)
         config_start = self.client.config.get(self.config_start_key, False)
         current_max = max(strptime_to_utc(bookmark_date or config_start), strptime_to_utc(config_start))
-        read_from = min(current_max, max(oldest_workflow or current_max, strptime_to_utc(config_start)))
+        earliest = max(utils.now() - UNFINISHED_FOR, strptime_to_utc(config_start))
+        read_from = min(current_max, max(oldest_workflow or current_max, earliest))
         records = []
         while True:
             response = self.client.get(extraction_url, params, {})

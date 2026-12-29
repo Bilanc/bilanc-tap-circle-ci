@@ -178,6 +178,16 @@ class SyncTests(unittest.TestCase):
         records, _ = self.run_sync()
         self.assertEqual(records["workflow_metrics"]["w-rerun"]["_pipeline_id"], "pipeline-of-w-rerun")
 
+    def test_old_metrics_are_not_replayed_without_the_pipelines_stream(self):
+        self.catalog.streams = [s for s in self.catalog.streams if s.tap_stream_id == "workflow_metrics"]
+        for pipeline, created_at in (("old", ago(days=20)), ("new", ago(hours=1))):
+            self.api.add("gh/acme/api", pipeline, created_at)
+            self.metric("gh/acme/api", pipeline)
+        first, state = self.run_sync()
+        second, _ = self.run_sync(state)
+        self.assertEqual(set(first["workflow_metrics"]), {"w-old", "w-new"})
+        self.assertEqual(set(second["workflow_metrics"]), {"w-new"})
+
     def test_workflow_without_metrics_is_awaited_for_a_week(self):
         self.api.add("gh/acme/api", "recent", ago(days=6))
         self.api.add("gh/acme/api", "old", ago(days=8))
