@@ -51,6 +51,8 @@ class FakeCircleCi:
                     copy.deepcopy(workflows[path[1]]) for workflows in self.projects.values() if path[1] in workflows
                 ]
             }
+        if path[0] == "workflow" and path[-1] != "job":
+            return {"id": path[1], "pipeline_id": f"pipeline-of-{path[1]}"}
         if path[0] == "workflow":
             return {"items": [{"id": f"job-{path[1]}", "status": "success"}]}
         if path[0] == "insights":
@@ -134,14 +136,68 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(set(records["workflows"]), {"w-recent", "w-latest"})
         self.assertEqual(again, state)
 
-    def test_metrics_of_a_run_that_finished_late(self):
-        self.api.add("gh/acme/api", "p1", ago(hours=1))
-        path = "gh/acme/api/workflows/build"
-        self.api.metrics[path] = [{"id": "m-new", "created_at": ago(hours=1)}]
+    def metric(self, project, pipeline):
+        workflow = self.api.projects[project][pipeline]
+        runs = self.api.metrics.setdefault(f"{project}/workflows/{workflow['name']}", [])
+        runs.append({"id": workflow["id"], "created_at": workflow["created_at"]})
+        runs.sort(key=lambda run: run["created_at"], reverse=True)
+
+    def test_late_metric_is_read_after_its_workflow_left_the_other_streams(self):
+        self.api.add("gh/acme/api", "p1", ago(days=3), status="running", name="deploy")
+        self.api.add("gh/acme/api", "p2", ago(hours=1))
         _, state = self.run_sync()
-        self.api.metrics[path].append({"id": "m-late", "created_at": ago(days=3)})
+        self.api.projects["gh/acme/api"]["p1"]["status"] = "success"
+        _, state = self.run_sync(state)
+        self.assertEqual(state["bookmarks"]["workflows"], {"gh/acme/api": []})
+
+        self.metric("gh/acme/api", "p1")
+        records, state = self.run_sync(state)
+        self.assertNotIn("w-p1", records["workflows"])
+        self.assertEqual(records["workflow_metrics"]["w-p1"]["_pipeline_id"], "p1")
+        self.assertNotIn("w-p1", state["bookmarks"]["awaiting_metrics"]["gh/acme/api"])
+
+    def test_metrics_keep_the_pipeline_of_their_own_workflow(self):
+        self.api.add("gh/acme/api", "p1", ago(days=5))
+        self.metric("gh/acme/api", "p1")
+        self.api.add("gh/acme/api", "p2", ago(days=2))
+        first, state = self.run_sync()
+        self.assertEqual(first["workflow_metrics"]["w-p1"]["_pipeline_id"], "p1")
+
+        self.api.add("gh/acme/api", "p3", ago(hours=1))
+        self.metric("gh/acme/api", "p2")
+        self.metric("gh/acme/api", "p3")
+        second, _ = self.run_sync(state)
+        self.assertEqual(
+            {key: record["_pipeline_id"] for key, record in second["workflow_metrics"].items()},
+            {"w-p2": "p2", "w-p3": "p3"},
+        )
+
+    def test_metric_of_an_unknown_workflow_looks_up_its_pipeline(self):
+        self.api.add("gh/acme/api", "p1", ago(hours=2))
+        self.api.metrics["gh/acme/api/workflows/build"] = [{"id": "w-rerun", "created_at": ago(hours=1)}]
+        records, _ = self.run_sync()
+        self.assertEqual(records["workflow_metrics"]["w-rerun"]["_pipeline_id"], "pipeline-of-w-rerun")
+
+    def test_workflow_without_metrics_is_awaited_for_a_week(self):
+        self.api.add("gh/acme/api", "recent", ago(days=6))
+        self.api.add("gh/acme/api", "old", ago(days=8))
+        _, state = self.run_sync()
+        self.assertEqual(list(state["bookmarks"]["awaiting_metrics"]["gh/acme/api"]), ["w-recent"])
+
+    def test_first_sync_after_the_upgrade_finds_unfinished_workflows(self):
+        self.api.add("gh/acme/api", "held", ago(days=3), status="on_hold")
+        self.api.add("gh/acme/api", "latest", ago(hours=1))
+        old_state = {
+            "bookmarks": {
+                "pipelines": {"gh/acme/api": ago(hours=1)},
+                "workflows": {"held": ago(days=3), "latest": ago(hours=1)},
+            }
+        }
+        _, state = self.run_sync(old_state)
+        self.assertEqual(state["bookmarks"]["workflows"], {"gh/acme/api": ["held"]})
+        self.api.projects["gh/acme/api"]["held"]["status"] = "success"
         records, _ = self.run_sync(state)
-        self.assertEqual(set(records["workflow_metrics"]), {"m-new", "m-late"})
+        self.assertEqual(records["workflows"]["w-held"]["status"], "success")
 
     def test_same_workflow_name_in_two_projects_has_metrics_for_both(self):
         for project in ("gh/acme/api", "gh/acme/web"):

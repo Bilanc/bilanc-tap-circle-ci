@@ -45,9 +45,9 @@ class Jobs(FullTableStream):
         """Sync implementation for `jobs` stream."""
         # pylint: disable=R0914
         with metrics.Timer(self.tap_stream_id, None):
-            workflows = Workflows(self.client).prefetch_workflow_ids(self.project)
+            workflows = Workflows(self.client).prefetch_workflows(self.project)
             with metrics.Counter(self.tap_stream_id) as counter:
-                for index, (workflow_id, pipeline_id) in enumerate(workflows, 1):
+                for index, (workflow_id, (_, pipeline_id, _)) in enumerate(workflows.items(), 1):
                     LOGGER.info("Syncing jobs for workflow *****%s (%s/%s)", workflow_id[-4:], index, len(workflows))
                     for rec in self.get_records(workflow_id):
                         rec["_workflow_id"], rec["_pipeline_id"] = workflow_id, pipeline_id

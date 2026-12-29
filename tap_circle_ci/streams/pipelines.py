@@ -9,6 +9,9 @@ from .abstracts import IncrementalStream
 
 LOGGER = get_logger()
 
+OVERLAP = timedelta(days=1)
+UNFINISHED_FOR = timedelta(days=7)
+
 
 class Pipelines(IncrementalStream):
     """class for `pipeline` stream."""
@@ -20,7 +23,6 @@ class Pipelines(IncrementalStream):
     config_start_key = "start_date"
     replication_key = "updated_at"
     valid_replication_keys = ["updated_at"]
-    overlap = timedelta(days=1)
     project = None
 
     def get_url_endpoint(self) -> str:
@@ -48,7 +50,10 @@ class Pipelines(IncrementalStream):
         current_bookmark_date = self.get_bookmark(state, f"{self.project}")
         pipeline_ids = []
         max_bookmark = strptime_to_utc(current_bookmark_date)
-        read_from = self.read_from(max_bookmark)
+        tracks_unfinished = self.project in state.get("bookmarks", {}).get("workflows", {})
+        overlap = OVERLAP if tracks_unfinished else UNFINISHED_FOR
+        start_date = strptime_to_utc(self.client.config[self.config_start_key])
+        read_from = min(max_bookmark, max(max_bookmark - overlap, start_date))
 
         with metrics.record_counter(self.tap_stream_id) as counter:
             for record in self.get_records():

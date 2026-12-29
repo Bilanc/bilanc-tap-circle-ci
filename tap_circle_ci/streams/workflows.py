@@ -1,17 +1,15 @@
 """tap-circle-ci workflows stream module."""
-from datetime import timedelta
 from typing import Dict, List, Tuple
 
 from singer import Transformer, get_logger, metrics, utils, write_record
 from singer.utils import strptime_to_utc
 
 from .abstracts import IncrementalStream
-from .pipelines import Pipelines
+from .pipelines import UNFINISHED_FOR, Pipelines
 
 LOGGER = get_logger()
 
 UNFINISHED_STATUSES = {"running", "failing", "on_hold"}
-UNFINISHED_FOR = timedelta(days=7)
 
 
 class Workflows(IncrementalStream):
@@ -41,18 +39,8 @@ class Workflows(IncrementalStream):
                 return records
             params["page-token"] = next_page_token
 
-    def share_workflows(self, workflows: List[Tuple[str, str, str]]) -> None:
-        names = {}
-        for _, name, pipeline_id in workflows:
-            names.setdefault(name, pipeline_id)
-        self.client.shared_workflow_ids = {
-            **(self.client.shared_workflow_ids or {}),
-            self.project: [(workflow_id, pipeline_id) for workflow_id, _, pipeline_id in workflows],
-        }
-        self.client.shared_workflow_names = {
-            **(self.client.shared_workflow_names or {}),
-            self.project: list(names.items()),
-        }
+    def share_workflows(self, workflows: Dict[str, Tuple[str, str, str]]) -> None:
+        self.client.shared_workflows = {**(self.client.shared_workflows or {}), self.project: workflows}
 
     def sync(self, state: Dict, schema: Dict, stream_metadata: Dict, transformer: Transformer) -> Dict:
         """Sync implementation for `workflows` stream."""
@@ -63,12 +51,12 @@ class Workflows(IncrementalStream):
         pipeline_ids = list(
             dict.fromkeys([*Pipelines(self.client).prefetch_pipeline_ids(self.project), *previously_unfinished])
         )
-        workflows, unfinished = [], []
+        workflows, unfinished = {}, []
         with metrics.Timer(self.tap_stream_id, None), metrics.Counter(self.tap_stream_id) as counter:
             for index, pipeline_id in enumerate(pipeline_ids, 1):
                 LOGGER.info("Syncing workflows for pipeline *****%s (%s/%s)", pipeline_id[-4:], index, len(pipeline_ids))
                 for record in self.get_records(pipeline_id):
-                    workflows.append((record["id"], record["name"], pipeline_id))
+                    workflows[record["id"]] = (record["name"], pipeline_id, record["created_at"])
                     created_at = strptime_to_utc(record[self.replication_key])
                     if record.get("status") in UNFINISHED_STATUSES and created_at >= unfinished_since:
                         unfinished.append(pipeline_id)
@@ -79,23 +67,16 @@ class Workflows(IncrementalStream):
         self.share_workflows(workflows)
         return self.write_bookmark(state, self.project, list(dict.fromkeys(unfinished)))
 
-    def load_workflows(self, project: str) -> None:
+    def prefetch_workflows(self, project: str) -> Dict[str, Tuple[str, str, str]]:
+        """Returns the project's workflows as {id: (name, pipeline id, created_at)}."""
         self.project = project
-        if project in (self.client.shared_workflow_ids or {}):
-            return
-        LOGGER.info("Fetching all workflow records for project %s", project)
-        self.share_workflows(
-            [
-                (record["id"], record["name"], pipeline_id)
-                for pipeline_id in Pipelines(self.client).prefetch_pipeline_ids(project)
-                for record in self.get_records(pipeline_id)
-            ]
-        )
-
-    def prefetch_workflow_ids(self, project: str) -> List[Tuple[str, str]]:
-        self.load_workflows(project)
-        return self.client.shared_workflow_ids[project]
-
-    def prefetch_workflow_names(self, project: str) -> List[Tuple[str, str]]:
-        self.load_workflows(project)
-        return self.client.shared_workflow_names[project]
+        if project not in (self.client.shared_workflows or {}):
+            LOGGER.info("Fetching all workflow records for project %s", project)
+            self.share_workflows(
+                {
+                    record["id"]: (record["name"], pipeline_id, record["created_at"])
+                    for pipeline_id in Pipelines(self.client).prefetch_pipeline_ids(project)
+                    for record in self.get_records(pipeline_id)
+                }
+            )
+        return self.client.shared_workflows[project]

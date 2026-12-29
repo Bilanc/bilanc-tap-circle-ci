@@ -1,7 +1,6 @@
 """tap-circle-ci abstract stream module."""
 #pylint: disable=W0223
 from abc import ABC, abstractmethod
-from datetime import datetime, timedelta
 from typing import Any, Dict, Tuple
 
 from singer import (
@@ -131,11 +130,6 @@ class IncrementalStream(BaseStream):
     replication_method = "INCREMENTAL"
     forced_replication_method = "INCREMENTAL"
     config_start_key = None
-    overlap = timedelta(0)
-
-    def read_from(self, bookmark: datetime) -> datetime:
-        start_date = strptime_to_utc(self.client.config[self.config_start_key])
-        return min(bookmark, max(bookmark - self.overlap, start_date))
 
     def get_bookmark(self, state: dict, key: Any = None) -> int:
         """A wrapper for singer.get_bookmark to deal with compatibility for
