@@ -1,4 +1,5 @@
 """tap-circle-ci unsubsrcibers stream module."""
+from datetime import timedelta
 from typing import Dict, Iterator, List
 
 from singer import Transformer, get_logger, metrics, utils, write_record
@@ -19,6 +20,7 @@ class Pipelines(IncrementalStream):
     config_start_key = "start_date"
     replication_key = "updated_at"
     valid_replication_keys = ["updated_at"]
+    overlap = timedelta(days=1)
     project = None
 
     def get_url_endpoint(self) -> str:
@@ -45,7 +47,8 @@ class Pipelines(IncrementalStream):
         """Implementation for `type: Incremental` stream."""
         current_bookmark_date = self.get_bookmark(state, f"{self.project}")
         pipeline_ids = []
-        max_bookmark = current_bookmark_date_utc = strptime_to_utc(current_bookmark_date)
+        max_bookmark = strptime_to_utc(current_bookmark_date)
+        read_from = self.read_from(max_bookmark)
 
         with metrics.record_counter(self.tap_stream_id) as counter:
             for record in self.get_records():
@@ -54,7 +57,7 @@ class Pipelines(IncrementalStream):
                 except IndexError as err:
                     LOGGER.error("Unable to process Record, Exception occurred: %s for stream %s", err, self.__class__)
                     raise err
-                if record_timestamp >= current_bookmark_date_utc:
+                if record_timestamp >= read_from:
                     pipeline_ids.append(record["id"])
                     record['inserted_at'] = utils.now().isoformat()
                     transformed_record = transformer.transform(record, schema, stream_metadata)

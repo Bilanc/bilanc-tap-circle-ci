@@ -1,6 +1,6 @@
 """tap-circle-ci product-reviews stream module."""
 
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 from singer import (
     Transformer,
@@ -10,11 +10,10 @@ from singer import (
     metrics,
     utils,
     write_record,
-    write_state,
 )
 
 from .abstracts import IncrementalStream
-from .workflows import Workflows
+from .workflows import UNFINISHED_FOR, Workflows
 from singer.utils import strftime, strptime_to_utc
 
 LOGGER = get_logger()
@@ -31,20 +30,7 @@ class WorkflowMetrics(IncrementalStream):
     replication_key = "created_at"
     valid_replication_keys = ["created_at"]
     config_start_key = "start_date"
-
-    def get_workflows(self, state: Dict) -> Tuple[List, int]:
-        """Returns index for sync resuming on interuption."""
-        shared_workflow_names = Workflows(self.client).prefetch_workflow_names(self.project)
-        last_synced = get_bookmark(state, self.tap_stream_id, "currently_syncing", False)
-        last_sync_index = 0
-        if last_synced:
-            for pos, (workflow_name, _) in enumerate(shared_workflow_names):
-                if workflow_name == last_synced:
-                    LOGGER.warning("Last Sync was interrupted after product *****%s", workflow_name)
-                    last_sync_index = pos
-                    break
-        LOGGER.info("last index for workflow-jobs %s", last_sync_index)
-        return shared_workflow_names, last_sync_index
+    overlap = UNFINISHED_FOR
 
     def get_records(self, workflow_name: str, bookmark_date: str) -> List:
         # pylint: disable=W0221
@@ -52,8 +38,8 @@ class WorkflowMetrics(IncrementalStream):
         params = {}
         extraction_url = self.url_endpoint.replace("WORKFLOW_NAME", workflow_name).replace("PROJECT", self.project)
         config_start = self.client.config.get(self.config_start_key, False)
-        bookmark_date = bookmark_date or config_start
-        bookmark_date = current_max = max(strptime_to_utc(bookmark_date), strptime_to_utc(config_start))
+        current_max = max(strptime_to_utc(bookmark_date or config_start), strptime_to_utc(config_start))
+        read_from = self.read_from(current_max)
         records = []
         while True:
             response = self.client.get(extraction_url, params, {})
@@ -63,7 +49,7 @@ class WorkflowMetrics(IncrementalStream):
                 break
             for record in raw_records:
                 record_timestamp = strptime_to_utc(record[self.replication_key])
-                if record_timestamp >= bookmark_date:
+                if record_timestamp >= read_from:
                     current_max = max(current_max, record_timestamp)
                     records.append(record)
                 else:
@@ -79,12 +65,10 @@ class WorkflowMetrics(IncrementalStream):
         """Sync implementation for `jobs` stream."""
         # pylint: disable=R0914
         with metrics.Timer(self.tap_stream_id, None):
-            pipelines, start_index = self.get_workflows(state)
-            LOGGER.info("STARTING SYNC FROM INDEX %s", start_index)
-            prod_len = len(pipelines)
+            workflows = Workflows(self.client).prefetch_workflow_names(self.project)
             with metrics.Counter(self.tap_stream_id) as counter:
-                for index, (workflow_name, pipeline_id) in enumerate(set(pipelines[start_index:]), max(start_index, 1)):
-                    LOGGER.info("Syncing jobs for workflow *****%s (%s/%s)", workflow_name, index, prod_len)
+                for index, (workflow_name, pipeline_id) in enumerate(workflows, 1):
+                    LOGGER.info("Syncing metrics for workflow %s (%s/%s)", workflow_name, index, len(workflows))
                     bookmark_key = f"{self.project}/{workflow_name}"
                     bookmark_date = get_bookmark(
                         state, self.tap_stream_id, bookmark_key
@@ -100,7 +84,4 @@ class WorkflowMetrics(IncrementalStream):
                         write_record(self.tap_stream_id, transformer.transform(rec, schema, stream_metadata))
                         counter.increment()
                     state = self.write_bookmark(state, bookmark_key, strftime(max_bookmark))
-                    state = self.write_bookmark(state, "currently_syncing", workflow_name)
-                    write_state(state)
-            state = clear_bookmark(state, self.tap_stream_id, "currently_syncing")
         return state
